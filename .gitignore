@@ -1,0 +1,32 @@
+# 运行时数据
+out/
+jobs/
+inbox/
+failed/
+_report/
+models/
+.venv/
+.venv*/
+__pycache__/
+*.pyc
+
+# 凭据与证书（永不入库）
+*.pem
+*.key
+*.enc
+secret.*
+ds_cred.json
+groq_key*
+cert.pem
+
+# 音频样本
+*.m4a
+*.wav
+*.mp3
+
+# 构建产物
+build/
+dist/
+*.apk
+*.dex
+*.log
