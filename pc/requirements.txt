@@ -1,0 +1,7 @@
+# 电脑端（pc/）依赖，Python 3.12 实测
+imageio-ffmpeg      # 音频转码（ffmpeg 二进制）
+numpy               # 长录音（>28 秒）分段
+comtypes            # Windows UI Automation 输入守卫（inputguard.py）
+Pillow              # 桌面悬浮球（不用悬浮球可不装）
+
+# pypinyin 为可选依赖：装了才做拼音校验，没装自动降级、不报错

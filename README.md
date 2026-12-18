@@ -58,15 +58,16 @@ VoiceKey 以 priv-app 形式工作：把 APK 放进 Magisk 模块的 `system/pri
 
 ```bash
 cd pc
-python -m venv .venv && .venv/Scripts/pip install imageio-ffmpeg
+python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
 .venv/Scripts/python enable_tls.py        # 生成自签证书
 .venv/Scripts/python set_pin.py           # 把指纹推到设备
 .venv/Scripts/python run_inkvoice.py      # 启动（由 _supervisor.py 守护更稳）
 ```
 
-`启动-静默.vbs` 是无窗口启动的入口。
+依赖见 `pc/requirements.txt`：`imageio-ffmpeg`（音频转码）、`numpy`（长录音分段）、`comtypes`（输入守卫，Windows UI Automation）、`Pillow`（桌面悬浮球）。Python 3.12 实测。
+`pypinyin` 是**可选**依赖：装了做拼音校验，没装自动降级不报错。
 
-> 辅助脚本（`apply_ds*.py`、`probe_ds.py`、`audit.py`）里仍留有占位路径 `D:/proj/...`，按本机实际路径调整即可。
+`启动-静默.vbs` 是无窗口启动的入口。
 
 ---
 
@@ -80,7 +81,6 @@ python selftest_upload.py     # 上传防护（鉴权/限流/大小/非法 id）
 python selftest_guard.py      # UIA 输入守卫
 python selftest_idempotent.py # 重复上传幂等
 python selftest_stage2.py     # 任务状态机
-python audit.py               # 静态审计
 python selftest_e2e.py        # 真实端到端（需要服务在跑）
 ```
 
