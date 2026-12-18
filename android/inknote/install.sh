@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # 安装便签 App，一次把该给的权限、root、配置、目录都弄好。
 # 用法：bash install.sh
+# 可选环境变量 VK_PC 指向电脑端 pc 目录（默认 ../../pc，用于读 groq_key.txt / hotwords.txt）
 set -e
 export MSYS_NO_PATHCONV=1
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-APK="$ROOT/dist/InkNote-0.1.apk"
+VK_PC="${VK_PC:-$ROOT/../../pc}"
+APK="$ROOT/dist/InkNote-0.2.apk"
 PKG="com.zuakeo.inknote"
 VK="com.zuakeo.voicekey"
 
@@ -32,8 +34,8 @@ echo "[5/7] 读取已配好的电脑地址与 Key"
 PC=$(adb shell "su -c 'cat /data/data/$VK/shared_prefs/vk.xml 2>/dev/null'" 2>/dev/null \
       | grep -o 'http[^<]*' | head -1 | tr -d '\r')
 GROQ=""
-if [ -f "$ROOT/../voicekey/pc/groq_key.txt" ]; then
-  GROQ=$(tr -d ' \r\n' < "$ROOT/../voicekey/pc/groq_key.txt")
+if [ -f "$VK_PC/groq_key.txt" ]; then
+  GROQ=$(tr -d ' \r\n' < "$VK_PC/groq_key.txt")
 fi
 echo "    电脑 = ${PC:-（空，App 里会自动扫局域网）}"
 
@@ -45,7 +47,7 @@ if adb shell "su -c 'test -f /data/data/$PKG/shared_prefs/ink.xml && echo yes'" 
 fi
 mkdir -p "$ROOT/build"
 if [ "$SKIP_PREFS" != "1" ]; then
-  python "$ROOT/tools/mk_prefs.py" "$ROOT/build/ink.xml" "$PC" "$GROQ" "$ROOT/../voicekey/pc/hotwords.txt"
+  python "$ROOT/tools/mk_prefs.py" "$ROOT/build/ink.xml" "$PC" "$GROQ" "$VK_PC/hotwords.txt"
   adb push "$ROOT/build/ink.xml" /data/local/tmp/ink.xml >/dev/null
   adb shell "su -c 'am force-stop $PKG; mkdir -p /data/data/$PKG/shared_prefs; cp /data/local/tmp/ink.xml /data/data/$PKG/shared_prefs/ink.xml; chown $UID_:$UID_ /data/data/$PKG/shared_prefs/ink.xml; chmod 660 /data/data/$PKG/shared_prefs/ink.xml; rm -f /data/local/tmp/ink.xml'"
 fi

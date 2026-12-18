@@ -107,7 +107,7 @@ public class MainActivity extends Activity {
         final SharedPreferences sp = getSharedPreferences("vk", MODE_PRIVATE);
 
         final EditText et = new EditText(this);
-        et.setHint("https://192.0.2.13:8765");
+        et.setHint("https://<电脑IP>:8765");
         et.setTextSize(15);
         et.setSingleLine(true);
         et.setText(sp.getString("server", ""));

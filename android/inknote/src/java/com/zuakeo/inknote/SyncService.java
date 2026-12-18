@@ -206,8 +206,35 @@ public class SyncService extends Service {
         }
     }
 
+    private static volatile long lastInkTry = 0;
+    private static final java.util.concurrent.atomic.AtomicBoolean INK_BUSY =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /**
+     * 便签同步给电脑。触发时机跟热词完全一样：网络恢复、打开页面、转写成功、15 分钟兜底。
+     * 不新建定时器 —— 只挂在既有的同步循环和事件上。
+     * 便签没变化时本地比一下指纹就返回，一个字节都不发；失败只写日志，不弹通知。
+     */
+    public static void maybeSyncInk(Context ctx, boolean force) {
+        if (!force && System.currentTimeMillis() - lastInkTry < 8000) return;
+        if (!INK_BUSY.compareAndSet(false, true)) return;
+        lastInkTry = System.currentTimeMillis();
+        final Context app = ctx.getApplicationContext();
+        new Thread(() -> {
+            try {
+                int n = Net.syncInk(app, force);
+                if (n > 0) Log.i(TAG, "便签已同步 " + n + " 条");
+            } catch (Throwable t) {
+                Log.w(TAG, "便签同步没成功：" + t);      // 静默重试，不打断转写
+            } finally {
+                INK_BUSY.set(false);
+            }
+        }, "ink-sync").start();
+    }
+
     private synchronized void syncOnce() {
         maybeSyncHotwords();
+        maybeSyncInk(this, false);
         File inbox = inboxDir(this);
         importPublicPending(inbox);
         importFromMediaStore(inbox);
@@ -276,6 +303,7 @@ public class SyncService extends Service {
             i.setPackage(getPackageName());
             sendBroadcast(i);
             notifyState("已转写 " + done + " 条");
+            maybeSyncInk(this, true);      // 刚多了一条便签，立刻同步
         }
     }
 

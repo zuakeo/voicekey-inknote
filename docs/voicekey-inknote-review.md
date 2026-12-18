@@ -1,3 +1,5 @@
+> **历史存档（2026-11）**：本文写于 2026-11，描述的是当时的状态；之后代码已多处更新（默认豆包 ASR、netguard、IP 自动同步、桌面悬浮球等）。最新行为以仓库 README 与代码为准。
+
 # 语音键 + 记事本：项目说明与评审请求
 
 > 这是我（非专业开发者）在自用墨水屏 Android 设备上做的一套"按住说话 → 文字 → 记事"工具。
@@ -261,7 +263,7 @@ POST /hotwords          → 写入并返回 {"mtime": ...}
 ## 12. 代码位置与构建
 
 ```
-D:/proj/
+<项目目录>/
 ├── voicekey/                 语音键（Android，Java，无 Gradle，用 build.sh 直接调 aapt2/javac/d8）
 │   ├── src/java/com/zuakeo/voicekey/KeyService.java   ← 核心：读 input 事件 + 录音 + 推送
 │   ├── src/java/com/zuakeo/voicekey/WakeActivity.java ← 1×1 透明壳，为了麦克风权限

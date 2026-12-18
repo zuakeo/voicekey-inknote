@@ -40,7 +40,9 @@ from ctypes import wintypes
 SENSITIVE = ("cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe",
              "conhost.exe", "mstsc.exe", "ssh.exe", "putty.exe",
              "keepass.exe", "keepassxc.exe", "1password.exe", "bitwarden.exe",
-             "openvpn.exe", "winscp.exe")
+             "openvpn.exe", "winscp.exe",
+             "yuanshen.exe", "genshinimpact.exe", "starrail.exe",
+             "bh3.exe", "zenlesszonezero.exe", "bettergi.exe")
 
 # 旧逻辑用的类名白名单，只在 VK_GUARD_FALLBACK=class 时启用
 TEXT_INPUT_CLASSES = (
@@ -51,6 +53,7 @@ TEXT_INPUT_CLASSES = (
 )
 
 # UIA 控件类型
+CT_COMBOBOX = 50003
 CT_EDIT = 50004
 CT_DOCUMENT = 50030
 CT_TEXT = 50020
@@ -272,6 +275,13 @@ def _has_text_pattern(el, mod):
         return False
 
 
+def _has_text_edit_pattern(el, mod):
+    try:
+        return bool(el.GetCurrentPropertyValue(mod.UIA_IsTextEditPatternAvailablePropertyId))
+    except Exception:
+        return False
+
+
 def _uia_probe():
     """在当前线程查焦点元素。失败抛异常，由上层统一降级。
 
@@ -293,6 +303,7 @@ def _uia_probe():
             "win": int(el.CurrentNativeWindowHandle or 0),
             "readonly": None,
             "text_pattern": False,
+            "text_edit_pattern": False,
         }
         state = _legacy_state(el, mod)
         if state is not None:
@@ -308,6 +319,7 @@ def _uia_probe():
         if ro is not None:
             info["readonly"] = ro
         info["text_pattern"] = _has_text_pattern(el, mod)
+        info["text_edit_pattern"] = _has_text_edit_pattern(el, mod)
         return info
     finally:
         del el
@@ -415,6 +427,13 @@ def verdict(exe="", hwnd=0):
                         return _deny("document_not_editable", name, "uia", hwnd, exe)
                     return _allow("text_document", name + "+textpattern", "uia", hwnd, exe)
                 return _allow("text_document", name, "uia", hwnd, exe)
+            if ct == CT_COMBOBOX:
+                # Electron/ARIA 富文本输入框（带 @ / 命令补全，如 Antigravity Message input）
+                # 会暴露成 ComboBox，同时具备可聚焦、非只读和 TextEditPattern；普通下拉框没有。
+                if (info["focusable"] and info["readonly"] is False
+                        and info["text_pattern"] and info["text_edit_pattern"]):
+                    return _allow("text_edit", name + "+textedit", "uia", hwnd, exe)
+                return _deny("not_text_input", name, "uia", hwnd, exe)
             if ct == CT_TEXT:
                 return _deny("static_text", name, "uia", hwnd, exe)
             return _deny("not_text_input", name, "uia", hwnd, exe)

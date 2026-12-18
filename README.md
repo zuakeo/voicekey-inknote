@@ -31,6 +31,21 @@
 
 ---
 
+## 电脑端模块
+
+- `inkvoice.py`：主服务（HTTPS 8765、任务状态机、转写 → `terms.py` 纠错 → `polish.py` 口语整理 → 标点 → 自动输入）
+- `asr_doubao.py` / `asr_cloud.py`：云端 ASR。默认豆包（火山引擎「豆包语音 · 录音文件识别极速版」）；`VK_ASR=groq` 强制回退 Groq Whisper，`VK_ASR=deepseek` 走 DeepSeek
+- `inputguard.py`：输入守卫（Win32 UI Automation；密码框、只读控件、非文本控件一律拒绝）
+- `paste_once.py` / `paste_shim.py` / `composer_paste.py`：输入子进程（逐字注入或剪贴板，带切窗保护）
+- `netguard.py`：不改主程序，给 8765 补网络侧防护（鉴权 / 限流）
+- `sync_pc_addr.py` / `set_pc_addr.py`：电脑换网络后把新 IP 自动同步给设备
+- `terms.py` + `hotwords.txt`：错字纠错表与热词表（`hotwords.example.txt` 是模板）
+- `manual_edits.py` / `typo_report.py`：从对话记录回收「手动改字」、统计高频错字
+- `语音悬浮球.pyw` / `语音记事本.pyw` / `vk_watchdog.pyw` / `vk_layer.py` / `vk_data.py` / `vk_paste.py` / `vk_clip.py`：桌面悬浮球与记事本（tkinter，只读 `pc/jobs`）
+- `_supervisor.py`：守护进程；`seccheck.py` / `自启体检.py` / `harden_acl.py`：只读体检与权限加固
+
+---
+
 ## 安全模型
 
 - 传输：自签证书 + **SHA-256 指纹固定**（`pc/set_pin.py` 写入设备），指纹为空时**拒绝上传、拒绝发现**。
@@ -50,6 +65,7 @@ cd android/inknote  && bash build.sh && bash install.sh
 cd android/voicekey && bash build.sh          # 产物为 Magisk 模块用的 APK
 ```
 
+签名默认用 `$HOME/.android/debug.keystore`，可用 `ANDROID_KEYSTORE` 覆盖。
 VoiceKey 以 priv-app 形式工作：把 APK 放进 Magisk 模块的 `system/priv-app/VoiceKey/`，重启后生效。`android/voicekey/magisk/` 里有模块骨架与守护脚本 `service.sh`。
 
 ---
@@ -67,7 +83,17 @@ python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
 依赖见 `pc/requirements.txt`：`imageio-ffmpeg`（音频转码）、`numpy`（长录音分段）、`comtypes`（输入守卫，Windows UI Automation）、`Pillow`（桌面悬浮球）。Python 3.12 实测。
 `pypinyin` 是**可选**依赖：装了做拼音校验，没装自动降级不报错。
 
-`启动-静默.vbs` 是无窗口启动的入口。
+### 配置 ASR Key
+
+Key 自己放在 `pc/` 下，程序只读不打印；首次读入后由 `vault.py` 用 Windows DPAPI 加密存成 `.enc` 并粉碎明文：
+
+| 后端 | Key 文件 | 说明 |
+|---|---|---|
+| 豆包（默认） | `pc/speech_key.txt` | 火山引擎**豆包语音**控制台建 API Key（UUID）；不是方舟 Ark 的大模型 Key |
+| Groq（回退） | `pc/groq_key.txt` | 设环境变量 `VK_ASR=groq` 生效 |
+
+`启动-静默.vbs` 是无窗口启动接收服务的入口；桌面悬浮球/记事本用 `启动-悬浮球.vbs`（或 `start-voicenotes.cmd`）。
+热词表：把 `pc/hotwords.example.txt` 复制为 `pc/hotwords.txt` 再按自己的口述内容改；加词前先跑 `python hotwords_check.py` 看额度余量。
 
 ---
 
@@ -82,6 +108,7 @@ python selftest_guard.py      # UIA 输入守卫
 python selftest_idempotent.py # 重复上传幂等
 python selftest_stage2.py     # 任务状态机
 python selftest_e2e.py        # 真实端到端（需要服务在跑）
+python hotwords_check.py      # 热词额度体检
 ```
 
 多数用例不依赖真实设备；端到端用例会自建一个 Win32 窗口，验证「转写 → 输入 → 读回」的完整链路。
@@ -103,5 +130,5 @@ python selftest_e2e.py        # 真实端到端（需要服务在跑）
 android/voicekey/   设备端录音与上传（Java + Magisk 模块）
 android/inknote/    便签应用（Java）
 pc/                 电脑端服务、输入守卫、测试与运维脚本
-docs/               交接文档与设计评审
+docs/               交接文档与历史评审（2026-11 存档，最新以 README 为准）
 ```

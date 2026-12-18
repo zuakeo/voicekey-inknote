@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """恢复/设置两个 App 里的电脑地址（读写都走 su，保留其它配置不动）。
 
-用法：  python set_pc_addr.py http://192.0.2.10:8765
+用法：  python set_pc_addr.py https://<电脑IP>:8765
 """
 import io
 import os

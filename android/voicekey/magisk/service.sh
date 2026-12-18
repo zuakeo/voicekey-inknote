@@ -54,46 +54,17 @@ start_vk() {
   [ -n "$saved" ] && log "锁屏阅读中拉起语音键（已恢复 $saved）"
 }
 
-# 当前前台的包名（取不到就返回空）
-top_pkg() {
-  dumpsys activity activities 2>/dev/null | grep -m1 mResumedActivity \
-    | sed -n 's/.* u0 \([^/ ]*\)\/.*/\1/p'
-}
-
 start_ink() {
-  # 便签走广播唤醒服务，不弹界面（am start-service 在这台机器上解析不了组件）。
-  # 应用被 am stop 过会处于 stopped 状态，普通广播投不进去，
-  # 必须带 --include-stopped-packages 才收得到 —— 少了这个参数，
-  # 广播永远失败，于是每次都回落到「拉界面」，界面就把正在看的书顶掉了。
-  am broadcast --include-stopped-packages -a $INK.WAKE -n $INK/.BootReceiver >/dev/null 2>&1
-  i=0
-  while [ $i -lt 4 ]; do
-    sleep 1
-    [ -n "$(pidof $INK)" ] && break
-    i=$((i + 1))
-  done
-  if [ -n "$(pidof $INK)" ]; then
-    log "广播唤醒便签成功"
-    return
-  fi
-
-  # 兜底才拉界面，且绝不抢别人的前台：
-  # 息屏、或用户正在用别的 App（读书、浏览器…）一律等下一轮。
-  tp=$(top_pkg)
-  case "$tp" in
-    ""|"$INK"|*launcher*|*Launcher*) ;;
-    *) log "便签未起，前台是 $tp，不抢焦点"; return ;;
-  esac
-  if ! dumpsys power 2>/dev/null | grep -q "mWakefulness=Awake"; then
-    log "便签未起，屏幕息着，等下一轮"
-    return
-  fi
-
-  saved=$(unlock_read)
-  am start -n $INK/.MainActivity >/dev/null 2>&1
-  sleep 3
-  restore_read "$saved"
-  log "界面拉起便签（当时前台=${tp:-未知}）"
+  # 便签走广播唤醒服务，不弹界面（am start-service 在这台机器上解析不了组件）
+  am broadcast -a $INK.WAKE -n $INK/.BootReceiver >/dev/null 2>&1
+  sleep 2
+  [ -z "$(pidof $INK)" ] && {
+    saved=$(unlock_read)
+    am start -n $INK/.MainActivity >/dev/null 2>&1
+    sleep 3
+    restore_read "$saved"
+    log "广播没拉起来，改用界面拉起便签"
+  }
 }
 
 # 把 /sdcard/InkNote/pending 里的录音搬进记事本私有收件箱。

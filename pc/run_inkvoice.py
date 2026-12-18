@@ -12,7 +12,15 @@ if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
 import inkvoice
+import netguard
 import paste_shim
+
+try:
+    _ng = netguard.install(inkvoice, inkvoice.log)
+    inkvoice.log("网络防护：%s"
+                 % ("开（鉴权失败限速 + /jobs 需凭证）" if _ng else "关"))
+except Exception as _e:                     # 防护装不上也不能耽误收语音
+    inkvoice.log("网络防护没装上（照常跑，风险同前）：%r" % (_e,))
 
 try:
     _on = paste_shim.install(inkvoice)

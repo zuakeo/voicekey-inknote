@@ -5,12 +5,13 @@
 与 SayIt 同模型）→ AI 整理 → 写剪贴板并粘贴到当前焦点窗口。
 
 识别后端：
+  0. 豆包     —— pc/speech_key.enc（豆包语音控制台 API Key），context.hotwords 5000 词（2026-12-18 起默认）
   1. Groq     —— pc/groq_key.txt（一行 key），支持热词 prompt（pc/hotwords.txt）
   2. DeepSeek —— pc/deepseek_key.txt 或 ds_cred.json（无热词能力）
   都没有就直接报错，不做任何本地推理、不下载模型。
 
 环境变量：
-  VK_ASR=groq|deepseek   强制指定后端
+  VK_ASR=doubao|groq|deepseek   强制指定后端
   VK_POLISH=0            关闭 AI 整理
   VK_AUTOPASTE=0         只进剪贴板不粘贴
 """
@@ -57,6 +58,7 @@ CLIP_ON_REFUSE = os.environ.get("VK_CLIP_ON_REFUSE", "0") == "1"
 import asr
 import terms
 import asr_cloud
+import asr_doubao
 import inputguard
 import vault
 import punct
@@ -336,10 +338,15 @@ def append_log(text):
 # ---------- 后端选择 ----------
 def provider():
     forced = os.environ.get("VK_ASR", "").strip().lower()
+    if forced == "doubao":
+        return "doubao" if asr_doubao.available() else "none"
     if forced == "deepseek":
         return "deepseek" if asr.available() else "none"
     if forced == "groq":
         return "groq" if asr_cloud.available() else "none"
+    # 2026-12-18 起默认豆包（有 speech_key 就用它；删掉 speech_key.enc 自动回 Groq）
+    if asr_doubao.available():
+        return "doubao"
     if asr_cloud.available():
         return "groq"
     if asr.available():
@@ -470,34 +477,123 @@ def polish_text(text):
         if out:
             log("AI 整理：%d 字" % len(out))
             return out
+        log("AI 整理失败：%s（回退原文，标点只能靠 whisper）"
+            % (getattr(polish, "LAST_ERROR", "") or "未知原因"))
     except Exception as e:
         log("AI 整理跳过：%r" % (e,))
     return text
 
 
-def is_silent(wav, threshold=500.0, frame=1600, min_frames=5):
+TYPO_LOG = os.path.join(LOGDIR, "typo_stats.jsonl")
+_PUNCT_CH = set(" \t\r\n\u3000，。？！、；：,.?!;:…—–-（）()【】[]「」《》“”‘’\"'")
+
+
+def _punct_only(s):
+    return all(c in _PUNCT_CH for c in (s or ""))
+
+
+def text_changes(a, b):
+    """返回把 a 校正成 b 的「非标点」替换对 [原词, 改词]。只看 replace，不记标点增删。"""
+    import difflib
+    out = []
+    try:
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b).get_opcodes():
+            if tag != "replace":
+                continue
+            old, new = a[i1:i2], b[j1:j2]
+            if _punct_only(old) and _punct_only(new):
+                continue
+            if old.strip() and new.strip():
+                out.append([old, new])
+    except Exception:
+        pass
+    return out
+
+
+def log_typo(cid, stage, a, b):
+    """把每次纠错改了什么写进 out\\typo_stats.jsonl（只记改动的碎片，不记整句）。"""
+    pairs = text_changes(a, b)
+    if not pairs:
+        return
+    rec = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "clip": cid or "",
+           "stage": stage,
+           "pairs": [[x[:30], y[:30]] for x, y in pairs]}
+    try:
+        with open(TYPO_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _same_pinyin(a, b):
+    try:
+        from pypinyin import lazy_pinyin
+        pa = lazy_pinyin(a or "")
+        pb = lazy_pinyin(b or "")
+        return bool(pa) and len(pa) == len(pb) and pa == pb
+    except Exception:
+        return False
+
+
+def polish_guard(before, after):
+    """AI 整理的改动必须只是「同音字替换」；读音对不上就整条回退，防它偷偷改写句子。
+
+    历史坑：模型把「怎么不管用啊」改成「怎么没用啊」——意思变了。
+    同音替换（例：实用→适用）放行；其它一律回退原文。
+    """
+    for old, new in text_changes(before, after):
+        if _same_pinyin(old, new):
+            continue
+        return False, "%r→%r 读音不符" % (old, new)
+    return True, ""
+
+
+def audio_stats(wav, threshold=320.0, frame=1600):
+    """量音频响度，返回 (peak, max_rms, loud, total)。
+
+    peak    满刻度 int16 的绝对峰值
+    max_rms 最响那个 100ms 窗口的 RMS
+    loud    RMS >= threshold 的窗口数
+    total   总窗口数
+
+    单独拆出来是为了让「几乎无声」的日志带上真实数字：
+    只写「跳过识别」根本分不清是麦克风没录到声音，还是门槛卡太高。
+    """
+    import wave
+    import numpy as np
+    with wave.open(wav, "rb") as w:
+        a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32)
+    if a.size == 0:
+        return 0.0, 0.0, 0, 0
+    peak = float(np.abs(a).max())
+    rms = []
+    for i in range(0, a.size, frame):
+        seg = a[i:i + frame]
+        if seg.size:
+            rms.append(float(np.sqrt((seg * seg).mean())))
+    if not rms:
+        return peak, 0.0, 0, 0
+    return peak, max(rms), sum(1 for r in rms if r >= threshold), len(rms)
+
+
+SILENT_RMS = 330.0   # 最响 100ms 窗口 RMS 低于此值才算「真的没录到」
+
+
+def is_silent(wav, threshold=SILENT_RMS, frame=1600):
     """静音就别送去识别了，否则 whisper 会编出「作词、曲：李宗盛」「321。」这种幻觉。
 
-    两个条件同时满足才算「有声」：
-      1. 按 100ms 窗口的 RMS >= threshold（不能整段平均，短句会被静音摊薄误杀）
-      2. 超过阈值的窗口数 >= min_frames（防一次碰撞噪声被当成说话）
-    实测：说话窗口 RMS 456~1471，纯静音窗口 55~100。
+    2026-12-15 重定判据：只看「最响 100ms 窗口的 RMS < 330」，不再要求「≥5 个窗口超阈」。
+    历史数据（receiver.log 带指标的 34 条）：
+      真没录到（超阈窗口 0 个）：最响窗口 RMS 102~298，峰值 267~2572
+      有声音被误杀（超阈窗口 1~4 个）：最响窗口 RMS 368~826，峰值 1136~4513
+    两类分界在 298 / 368 之间，330 是谷底；旧规则「窗口数 ≥5」正是把轻声、短句冤杀的元凶。
+    门槛以下照旧丢弃；门槛以上的模糊输入交给放大 + 云端模型三重置信过滤终审。
     """
     try:
-        import wave
-        import numpy as np
-        with wave.open(wav, "rb") as w:
-            a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32)
-        if a.size == 0:
+        peak, max_rms, loud, total = audio_stats(wav, 320.0, frame)
+        if total == 0:
             return True
-        loud = 0
-        for i in range(0, a.size, frame):
-            seg = a[i:i + frame]
-            if seg.size and float(np.sqrt((seg * seg).mean())) >= threshold:
-                loud += 1
-                if loud >= min_frames:
-                    return False
-        return True
+        return max_rms < threshold
     except Exception:
         return False
 
@@ -586,7 +682,8 @@ CLIP_RE = re.compile(
     r"|(?:vk|rec|c)_\d{8}_\d{6}(?:_[0-9a-f]{6})?)$", re.I)
 
 MAX_QUEUE = int(os.environ.get("VK_MAX_QUEUE", "20"))
-JOB_KEEP_DAYS = int(os.environ.get("VK_JOB_KEEP_DAYS", "7"))
+# 2026-12-02 用户要求：只保留最近 3 天，更早的自动删（删前先归档到 out\notes_archive.jsonl）
+JOB_KEEP_DAYS = int(os.environ.get("VK_JOB_KEEP_DAYS", "0"))   # 2026-12-15 起默认 0=永不自动删，样本全留)
 FAILED_KEEP_DAYS = int(os.environ.get("VK_FAILED_KEEP_DAYS", "0"))   # 0 = 永不自动删
 
 
@@ -786,13 +883,42 @@ def reconcile_jobs():
     return stats
 
 
-def cleanup_old():
-    """只清确定已完成/失败的任务记录，绝不碰还在排队的。
+ARCHIVE_JSONL = os.path.join(LOGDIR, "notes_archive.jsonl")
 
-    失败音频默认**永不自动删除**（FAILED_KEEP_DAYS=0），跟文档里
-    「失败录音绝不删除」保持一致；要开自动清理再显式设天数。
+
+def archive_job(st, cid):
+    """删 jobs/<id>.json 之前，把正文追加进归档文件。
+
+    归档失败就不删 —— 宁可多留一天，也不能把记录悄悄弄丢。
+    """
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        with open(ARCHIVE_JSONL, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "cid": cid,
+                "t": st.get("t"),
+                "raw": st.get("raw") or "",     # 原文也留，错字统计/复盘才有依据
+                "text": st.get("text") or "",
+                "paste_state": st.get("paste_state") or "",
+            }, ensure_ascii=False) + "\n")
+        return True
+    except OSError as e:
+        log("归档失败，暂不删除 %s（%r）" % (cid, e))
+        return False
+
+
+ARCHIVE_AFTER_DAYS = 1   # 完成满 1 天归档一份到 notes_archive.jsonl（带 raw），不删 jobs
+
+
+def cleanup_old():
+    """归档旧任务记录；JOB_KEEP_DAYS>0 时才删超期记录（默认 0 = 永不删）。
+
+    每条完成的记录满 ARCHIVE_AFTER_DAYS 天归档一次到 out\\notes_archive.jsonl（raw+text），
+    用 archived 标记防重复；jobs\\*.json 本身保留（样本全留）。
+    失败音频默认**永不自动删除**（FAILED_KEEP_DAYS=0）；要开自动清理再显式设天数。
     """
     now = time.time()
+    gone = archived = 0
     for p in glob.glob(os.path.join(JOB_DIR, "*.json")):
         try:
             with open(p, encoding="utf-8") as f:
@@ -800,12 +926,28 @@ def cleanup_old():
         except (OSError, ValueError):
             continue
         t = float(st.get("t") or 0)
-        if st.get("state") in ("done", "empty", "needs_review") and t and \
-                now - t > JOB_KEEP_DAYS * 86400:
+        if st.get("state") not in ("done", "empty", "needs_review") or not t:
+            continue
+        cid = os.path.splitext(os.path.basename(p))[0]
+        age = now - t
+        if not st.get("archived") and age > ARCHIVE_AFTER_DAYS * 86400 and \
+                (st.get("text") or st.get("raw")):
+            if archive_job(st, cid):
+                try:
+                    job_write(cid, archived=True)
+                    archived += 1
+                except Exception:
+                    pass
+        if JOB_KEEP_DAYS > 0 and age > JOB_KEEP_DAYS * 86400:
             try:
                 os.remove(p)
+                gone += 1
             except OSError:
                 pass
+    if archived:
+        log("归档 %d 条旧记录到 out\\notes_archive.jsonl（jobs 记录保留）" % archived)
+    if gone:
+        log("清理 %d 天前的记录 %d 条" % (JOB_KEEP_DAYS, gone))
     if FAILED_KEEP_DAYS <= 0:
         return
     for p in glob.glob(os.path.join(FAILED, "*")):
@@ -815,26 +957,100 @@ def cleanup_old():
         except OSError:
             pass
 
+
+def cleanup_loop(interval=3600):
+    """服务常年不重启，所以清理不能只在启动时跑一次。每小时扫一遍。"""
+    while True:
+        time.sleep(interval)
+        try:
+            cleanup_old()
+        except Exception as e:
+            try:
+                log("定期清理出错（忽略）：%r" % (e,))
+            except Exception:
+                pass
+
+def _asr_candidates():
+    """按优先级返回当前可用的后端列表。显式设 VK_ASR 时只返回指定后端。"""
+    forced = os.environ.get("VK_ASR", "").strip().lower()
+    avail = {
+        "doubao": asr_doubao.available,
+        "groq": asr_cloud.available,
+        "deepseek": asr.available,
+    }
+    if forced in avail:
+        return [forced] if avail[forced]() else []
+    return [name for name in ("doubao", "groq", "deepseek") if avail[name]()]
+
+
+def _asr_raw(name, wav):
+    """调用单个 ASR 后端完成识别并返回原文。"""
+    if name == "doubao":
+        # 豆包极速版（同步）：整段 ≤60s 直接发 24k mp3，不需要像 whisper 那样切 28 秒
+        up = to_mp3(wav)
+        try:
+            return asr_doubao.transcribe(up)
+        finally:
+            try:
+                os.remove(up)
+            except OSError:
+                pass
+    if name == "groq":
+        return transcribe_full(wav)
+    raw, _ms = asr.transcribe_wav(wav)
+    return raw
+
+
 def transcribe_ex(path):
-    p = provider()
-    if p == "none":
-        raise RuntimeError("没有配置云端 key（pc/groq_key.txt）")
+    cands = _asr_candidates()
+    if not cands:
+        raise RuntimeError("没有配置云端 key（speech_key / groq_key / deepseek_key）")
     wav = to_wav(path)
     try:
         trim_silence(wav)
-        if is_silent(wav):
-            log("音频几乎无声，跳过识别")
+        try:
+            peak, max_rms, loud, total = audio_stats(wav)
+        except Exception:
+            peak, max_rms, loud, total = 0.0, 0.0, 0, 0
+        if max_rms < SILENT_RMS:
+            log("音频几乎无声，跳过识别（峰值 %.0f｜最响窗口RMS %.0f｜超阈窗口 %d/%d）"
+                % (peak, max_rms, loud, total))
+            try:
+                dst = os.path.join(FAILED, os.path.basename(path))
+                if not os.path.exists(dst):
+                    shutil.copy2(path, dst)
+                log("录音已留底：failed/%s" % os.path.basename(dst))
+            except OSError:
+                pass
             return "", ""
         normalize_wav(wav)
-        if p == "groq":
-            raw = transcribe_full(wav)
-        else:
-            raw, _ms = asr.transcribe_wav(wav)
+        raw = None
+        last_err = None
+        for idx, name in enumerate(cands):
+            try:
+                raw = _asr_raw(name, wav)
+                break
+            except Exception as e:
+                last_err = e
+                if idx + 1 < len(cands):
+                    log("%s ASR 失败（%r），自动降级到 %s" % (name, e, cands[idx + 1]))
+        if raw is None:
+            raise last_err
+        cid0 = clip_of(path)
         fixed = terms.fix(raw)          # 专有名词纠错（LSPosed / Thanox / priv-app …）
+        log_typo(cid0, "terms", raw, fixed)
         polished = polish_text(fixed)
+        if polished != fixed:
+            ok, why = polish_guard(fixed, polished)
+            if not ok:
+                log("AI 整理改字被安全闸回退（%s）" % why)
+                polished = fixed
+        log_typo(cid0, "polish", fixed, polished)
         # Groq 对中文常输出半角标点（`,` `?`），而润色只「补标点、不改写」，
         # 看到已有逗号就不动。这里再加一层确定性本地化，不依赖模型。
-        return raw, terms.fix(punct.fix(polished))
+        final = terms.fix(punct.fix(polished))
+        log_typo(cid0, "punct", polished, final)
+        return raw, final
     finally:
         try:
             os.remove(wav)
@@ -917,7 +1133,8 @@ def do_paste(cid, text):
 
 
 def worker():
-    log("识别后端：%s" % {"groq": "Groq " + asr_cloud.GROQ_MODEL + "（云端）",
+    log("识别后端：%s" % {"doubao": "豆包 录音文件识别 2.0 极速版（云端）",
+                          "groq": "Groq " + asr_cloud.GROQ_MODEL + "（云端）",
                           "deepseek": "DeepSeek ASR（云端）",
                           "none": "未配置（不会用本地模型）"}[provider()])
     log("AI 整理：%s" % ("开" if POLISH else "关"))
@@ -1096,6 +1313,7 @@ def main():
            "" if gw["uia"] else "（UIA 不可用 → 自动输入会全部拒绝，检查 comtypes）"))
     reconcile_jobs()
     cleanup_old()
+    threading.Thread(target=cleanup_loop, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
     try:
         srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)

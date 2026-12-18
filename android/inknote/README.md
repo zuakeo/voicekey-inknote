@@ -62,7 +62,7 @@
 ## 构建 / 安装
 
 ```bash
-cd android/inknote && bash build.sh   # → dist/InkNote-0.1.apk
+cd android/inknote && bash build.sh   # → dist/InkNote-0.2.apk
 bash install.sh                                # 装 + 授权 + 给 root + 灌配置
 ```
 

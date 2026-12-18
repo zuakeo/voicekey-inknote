@@ -1,8 +1,16 @@
 # -*- coding: utf-8 -*-
 """开启 HTTPS：自签一张证书，把指纹写进两个 App 的配置，重启服务并自测。
 
-用法： python enable_tls.py [电脑IP]
+用法：
+    python enable_tls.py --check     只看证书状态（到期时间、剩余天数），不改任何东西
+    python enable_tls.py             证书已存在时**什么都不做**（防止误跑换掉指纹）
+    python enable_tls.py <IP> --force  真要重生成（需要 adb 在线，否则拒绝）
 回退： python disable_tls.py
+
+⚠️ 换电脑 IP 不需要跑本脚本。手机端只认证书指纹、不校验主机名
+   （KeyService.installTls 里 HostnameVerifier 恒 true），地址用 set_pc_addr.py 改即可。
+   反过来，重生成证书会让手机上存的旧指纹失效 → 必须当场把新指纹推下去，
+   推不下去就是「今天能连、明天连不上」。所以默认拒绝覆盖。
 """
 import base64
 import hashlib
@@ -40,6 +48,74 @@ def current_host():
     if m:
         return m.group(1).split(":")[0]
     return None
+
+
+def cert_body():
+    """读证书文本；读不到返回 None。"""
+    try:
+        return io.open(CERT, encoding="utf-8").read()
+    except Exception:
+        return None
+
+
+def cert_info():
+    """只读证书的公开信息：到期时间、剩余天数。不解私钥、不打印指纹全文。"""
+    if not os.path.exists(CERT):
+        return None
+    try:
+        d = ssl._ssl._test_decode_cert(CERT)
+    except Exception:
+        return {"not_after": "解析失败", "days_left": None}
+    na = d.get("notAfter") or ""
+    left = None
+    try:
+        left = int((ssl.cert_time_to_seconds(na) - time.time()) // 86400)
+    except Exception:
+        pass
+    return {"not_after": na, "days_left": left}
+
+
+def adb_online():
+    """有设备在线返回序列号，否则 None。重生成证书前必须为真——否则推不了新指纹。"""
+    try:
+        r = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=15)
+    except Exception:
+        return None
+    for line in (r.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            return parts[0]
+    return None
+
+
+def backup_cert():
+    """重生成前把旧证书挪到备份目录（不删，只留档）。"""
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    dst = os.path.join("D:\\dsh\\backup", "%s_voicekey_tls_regen" % stamp)
+    try:
+        os.makedirs(dst, exist_ok=True)
+        for f in (CERT, KEY):
+            if os.path.exists(f):
+                shutil.copy2(f, os.path.join(dst, os.path.basename(f)))
+        return dst
+    except Exception as e:
+        print("备份旧证书失败：", e)
+        return None
+
+
+def show_status():
+    """--check：只看不改。"""
+    info = cert_info()
+    if not info:
+        print("没有证书文件：当前是 HTTP（或证书被删了）")
+        return 0
+    print("证书到期：", info["not_after"])
+    if info["days_left"] is not None:
+        print("剩余天数：", info["days_left"], "天")
+    p = cert_pin()
+    if p:
+        print("指纹前 8 位：", p[:8], "…（完整值不打印）")
+    return 0
 
 
 def make_cert(host, exe):
@@ -112,15 +188,48 @@ def verify(host, pin):
 
 
 def main():
+    argv = sys.argv[1:]
+    if "--check" in argv:
+        return show_status()
+    force = "--force" in argv
+    argv = [a for a in argv if not a.startswith("--")]
+
     exe = openssl()
     if not exe:
         print("找不到 openssl，先装一个（或把路径写进脚本）")
         return 1
-    host = sys.argv[1] if len(sys.argv) > 1 else current_host()
+
+    have_cert = os.path.exists(CERT) and os.path.exists(KEY)
+
+    # ⚠️ 默认不重生成。重生成 = 换指纹 = 手机和便签上的旧指纹全部失效，
+    #    这是这套系统里唯一「跑一下就可能全断」的操作。换 IP 完全不需要它。
+    if have_cert and not force:
+        print("证书已存在，指纹没变，不动它。")
+        print("（换电脑 IP 不用重跑本脚本：手机端不校验主机名，只认指纹；")
+        print("  地址用 set_pc_addr.py 改，0.14.1 也会自己发现同网段的电脑。）")
+        print("")
+        show_status()
+        return 0
+
+    host = argv[0] if argv else current_host()
     if not host:
         print("拿不到电脑 IP：请用 python enable_tls.py <电脑IP>")
         return 1
     print("电脑 IP:", host)
+
+    if have_cert:
+        # 只有 --force 才走到这里，而且必须先确认 adb 在线，否则推不了新指纹 → 必断
+        sn = adb_online()
+        if not sn:
+            print("")
+            print("已拒绝：重生成会换掉指纹，但 adb 里没有设备在线，新指纹推不过去。")
+            print("结果就是证书换了、手机还认旧的 → 全断。请先连上设备（或开无线调试）再跑。")
+            return 1
+        print("设备在线：", sn)
+        bk = backup_cert()
+        if bk:
+            print("旧证书已备份到：", bk)
+
     if not make_cert(host, exe):
         return 1
     pin = cert_pin()
@@ -128,6 +237,9 @@ def main():
     push_prefs(host, pin)
     restart_service()
     ok = verify(host, pin)
+    if not ok and have_cert:
+        print("")
+        print("⚠️ 自测没通过。旧证书在备份目录里，可整份拷回 pc\\ 覆盖后重跑本脚本修回。")
     print("\n结果：", "HTTPS 已生效" if ok else "没成功，可以跑 disable_tls.py 回退")
     return 0 if ok else 1
 

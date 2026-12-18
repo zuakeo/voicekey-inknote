@@ -28,13 +28,19 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.Socket;
+import java.net.URL;
 import java.net.URLEncoder;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.Enumeration;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -94,6 +100,8 @@ public class KeyService extends Service {
     private volatile boolean retrying = false;
     private Thread retryThread;
     private ConnectivityManager.NetworkCallback netCallback;
+    /** 网络回调触发的重找冷却，防信号抖动时反复扫 254 个 IP */
+    private volatile long lastNetScanAt = 0;
 
     /** 本进程是否已经点亮过麦克风 */
     private volatile boolean micBlessed = false;
@@ -902,51 +910,122 @@ public class KeyService extends Service {
         } catch (Throwable ignored) { }
     }
 
-    /** 连续失败时扫一遍同网段，找到电脑就改掉 pref 里的地址。 */
+    /**
+     * 本机所有活跃 IPv4 的 /24 前缀（WiFi 与热点都会列出）。
+     *
+     * 只用 NetworkInterface，不用 WifiManager：后者要 ACCESS_WIFI_STATE，
+     * 而这台的 PackageManager 不重扫 /system/priv-app 里换掉的 APK，
+     * 加权限就得彻底卸载重装 + 两次重启，代价远大于收益。
+     */
+    private List<String> localPrefixes() {
+        List<String> out = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            if (nis == null) return out;
+            while (nis.hasMoreElements()) {
+                NetworkInterface ni = nis.nextElement();
+                if (ni == null || !ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (!(a instanceof Inet4Address)) continue;
+                    String ip = a.getHostAddress();
+                    if (ip == null || ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
+                    int dot = ip.lastIndexOf('.');
+                    if (dot <= 0) continue;
+                    String p = ip.substring(0, dot + 1);
+                    if (!out.contains(p)) out.add(p);
+                }
+            }
+        } catch (Throwable t) {
+            dbg("localPrefixes fail: " + t);
+        }
+        return out;
+    }
+
+    /** pref 里的电脑地址是否落在本机某个网段内。false = 已换网络，必须重找。 */
+    private boolean serverInLocalSubnet() {
+        String base = getSharedPreferences("vk", MODE_PRIVATE).getString("server", "");
+        if (base == null || base.trim().isEmpty()) return false;
+        String host;
+        try {
+            host = new URL(base.trim()).getHost();
+        } catch (Throwable t) {
+            return false;
+        }
+        int dot = host.lastIndexOf('.');
+        if (dot <= 0) return false;
+        return localPrefixes().contains(host.substring(0, dot + 1));
+    }
+
+    /**
+     * 连续失败时扫一遍本网段，找到电脑就改掉 pref 里的地址。
+     *
+     * 扫描起点取自**本机实际 IP**，不再取自 pref 里的旧地址 —— 旧逻辑拿旧地址
+     * 推网段，一换 WiFi / 热点（10.254.162.x → 10.55.17.x）就变成扫一个自己
+     * 根本不在的网络，254 个 IP 全空，自动发现永远失效。旧网段仅在能解析时
+     * 作为兜底追加（「同网段内电脑换了 IP」的老场景仍走它）。
+     */
     private void rediscover() {
         if (rediscovering) return;
         rediscovering = true;
         final String base = getSharedPreferences("vk", MODE_PRIVATE).getString("server", "");
         dbg("rediscover start, base=" + base);
-        if (base == null) { rediscovering = false; return; }
-        String host;
-        try {
-            host = new URL(base.trim()).getHost();
-        } catch (Throwable t) {
+
+        List<String> cand = new ArrayList<>(localPrefixes());
+        if (base != null && !base.trim().isEmpty()) {
+            try {
+                String h = new URL(base.trim()).getHost();
+                int d = h.lastIndexOf('.');
+                if (d > 0 && d < h.length() - 1) {
+                    String old = h.substring(0, d + 1);
+                    if (!cand.contains(old)) cand.add(old);
+                }
+            } catch (Throwable ignored) { }
+        }
+        if (cand.isEmpty()) {
+            dbg("无可用网段，放弃");
             rediscovering = false;
             return;
         }
-        final String prefix = host.substring(0, host.lastIndexOf('.') + 1);
-        if (prefix.equals(host)) { rediscovering = false; return; }
+        // 异常情况（VPN、多网卡）最多扫 3 个网段，别把电耗光
+        final List<String> targets = cand.size() > 3 ? cand.subList(0, 3) : cand;
+        dbg("待扫网段 " + targets);
+
         new Thread(() -> {
             final AtomicBoolean found = new AtomicBoolean(false);
             ExecutorService pool = Executors.newFixedThreadPool(24);
             try {
-            for (int i = 1; i <= 254 && !found.get(); i++) {
-                final String h = prefix + i;
-                pool.execute(() -> {
-                    if (found.get()) return;
-                    final String scheme = probeScheme(h);
-                    if (scheme != null) {
-                        dbg("probe ok: " + scheme + "://" + h + ":8765");
-                        if (found.compareAndSet(false, true)) {
-                            // 只回写 https://：电脑端证书加载失败时拒绝以明文启动，
-                            // 所以不存在合法的 http 服务端；回写 http 既连不上，
-                            // 也等于自己把安全等级降下来（阶段 A 要求）。
-                            String url = scheme + "://" + h + ":8765";
-                            getSharedPreferences("vk", MODE_PRIVATE).edit()
-                                    .putString("server", url).apply();
-                            dbg("server -> " + url);
-                            Log.i(TAG, "重新找到电脑: " + url);
-                            notifyState("已重新连上电脑 " + h);
-                            toast("已重新连上电脑 " + h);
-                        }
+                for (String prefix : targets) {
+                    if (found.get()) break;
+                    dbg("扫描 " + prefix + "0/24");
+                    for (int i = 1; i <= 254 && !found.get(); i++) {
+                        final String h = prefix + i;
+                        pool.execute(() -> {
+                            if (found.get()) return;
+                            final String scheme = probeScheme(h);
+                            if (scheme != null) {
+                                dbg("probe ok: " + scheme + "://" + h + ":8765");
+                                if (found.compareAndSet(false, true)) {
+                                    // 只回写 https://：电脑端证书加载失败时拒绝以明文启动，
+                                    // 所以不存在合法的 http 服务端；回写 http 既连不上，
+                                    // 也等于自己把安全等级降下来（阶段 A 要求）。
+                                    String url = scheme + "://" + h + ":8765";
+                                    getSharedPreferences("vk", MODE_PRIVATE).edit()
+                                            .putString("server", url).apply();
+                                    dbg("server -> " + url);
+                                    Log.i(TAG, "重新找到电脑: " + url);
+                                    notifyState("已重新连上电脑 " + h);
+                                    toast("已重新连上电脑 " + h);
+                                }
+                            }
+                        });
                     }
-                });
-            }
+                }
             } finally {
                 pool.shutdown();
-                try { pool.awaitTermination(40, java.util.concurrent.TimeUnit.SECONDS); }
+                // 两个网段最坏 508 个任务 / 24 线程 × 1.8s ≈ 38s，留足余量
+                try { pool.awaitTermination(90, java.util.concurrent.TimeUnit.SECONDS); }
                 catch (InterruptedException ignored) { }
                 dbg("scan done, found=" + found.get());
                 rediscovering = false;
@@ -1017,6 +1096,18 @@ public class KeyService extends Service {
                     public void onAvailable(Network network) {
                         new Thread(() -> {
                             try { Thread.sleep(2500); } catch (InterruptedException ignored) { }
+                            // 换 WiFi / 热点后，pref 里的旧地址根本不在本网，
+                            // 等「连续失败 3 次」才发现太慢 —— 这里直接比网段：
+                            // 不在本网就立刻重找；同网段正常时零开销（不发包）。
+                            // 10 分钟冷却，防信号抖动时反复扫 254 个 IP。
+                            if (!serverInLocalSubnet()) {
+                                long now = System.currentTimeMillis();
+                                if (now - lastNetScanAt > 10 * 60 * 1000L) {
+                                    lastNetScanAt = now;
+                                    dbg("网段不匹配，主动重找");
+                                    rediscover();
+                                }
+                            }
                             retryPending();
                         }, "retry-net").start();
                     }

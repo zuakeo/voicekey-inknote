@@ -91,6 +91,30 @@ public class NoteDb extends SQLiteOpenHelper {
         return out;
     }
 
+    /**
+     * 同步给电脑用：一次读出全部便签的「文字 + 元数据」。
+     * 只查询，不写、不删、不改表结构；录音路径不往外带（对本机以外没意义）。
+     */
+    public List<Note> allForSync() {
+        List<Note> out = new ArrayList<>();
+        Cursor c = getReadableDatabase().rawQuery(
+                "select id,text,sec,created,state from note order by id", null);
+        try {
+            while (c.moveToNext()) {
+                Note n = new Note();
+                n.id = c.getLong(0);
+                n.text = c.getString(1);
+                n.sec = c.getInt(2);
+                n.created = c.getLong(3);
+                n.state = c.getInt(4);
+                out.add(n);
+            }
+        } finally {
+            c.close();
+        }
+        return out;
+    }
+
     public Note get(long id) {
         Cursor c = getReadableDatabase().query("note", null, "id=?",
                 new String[]{String.valueOf(id)}, null, null, null);

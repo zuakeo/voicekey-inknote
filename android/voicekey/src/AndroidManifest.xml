@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.zuakeo.voicekey"
-    android:versionCode="13"
-    android:versionName="0.13">
+    android:versionCode="14"
+    android:versionName="0.14.1">
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -16,7 +16,8 @@
 
     <!-- Android 11 的包可见性：不声明就 getPackageInfo("com.zuakeo.inknote") 会抛
          NameNotFoundException，拿不到便签的 uid，也就写不进它的私有收件箱。
-         实测报错是「pushToInbox: 查不到便签的 uid」，录音只能回落公共目录。 -->
+         实测报错是「pushToInbox: 查不到便签的 uid」，录音只能回落公共目录。
+         ⚠️ 回到 0.14 时恢复本段（0.21 曾因 PMS 解析问题摘掉并改走 root 兜底）。 -->
     <queries>
         <package android:name="com.zuakeo.inknote" />
     </queries>

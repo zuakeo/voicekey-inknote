@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""上传接口：POST /upload、POST /hotwords。
+"""上传接口：POST /upload、POST /hotwords、POST /inkbackup。
 
 第三轮评审的两条要求落在这里：
 
@@ -83,6 +83,158 @@ def send(h, code, body, ctype="application/json", extra=None, close=False):
         h.close_connection = True
 
 
+# ── 便签同步（InkNote → 电脑）──────────────────────────────────────────
+# 存 out/inknote_backup/notes.json。只收文字和元数据，按编号合并、只增不改。
+INK_DIR = os.path.join("out", "inknote_backup")
+INK_FILE = os.path.join(INK_DIR, "notes.json")
+INK_MAX_BODY = 1024 * 1024        # 15 条便签才几 KB，1MB 是天花板
+INK_MAX_NOTES = 5000
+INK_MAX_TEXT = 20000
+_ink_lock = threading.Lock()
+
+
+def _ink_load(V):
+    """读现有的 notes.json；坏了就当空的，不因为一份坏文件把同步打死。"""
+    p = os.path.join(V.BASE, INK_FILE)
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get("notes"), list):
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "notes": []}
+
+
+def handle_inkbackup(h, V, n, ip):
+    """收手机便签。
+
+    安全边界（不是「有鉴权就万事大吉」）：
+      · 鉴权在 inkvoice.Handler.do_POST 里已经做过，跟热词同一把令牌
+      · 只收 JSON，字段类型/长度/条数全校验，坏数据整包拒、绝不落盘
+      · 同一个编号已存在但文字不一样 → 保留电脑上的旧内容，记警告
+        （正常情况便签文字不会变，变了就是有人想覆盖你已有的记录）
+    """
+    if n > INK_MAX_BODY:
+        send(h, 413, "too large", "text/plain", close=True)
+        V.log("便签同步：请求体 %d 字节超上限，拒收（%s）" % (n, ip))
+        return
+    if not _take_ip(ip, n):
+        send(h, 429, "byte budget exceeded", "text/plain",
+             {"Retry-After": "60"}, close=True)
+        return
+    try:
+        h.connection.settimeout(READ_TIMEOUT)
+        raw = h.rfile.read(n)
+    except (socket.timeout, OSError):
+        h.close_connection = True
+        return
+    if len(raw) != n:
+        send(h, 400, "short body", "text/plain")
+        return
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+        notes = data.get("notes")
+        if not isinstance(notes, list):
+            raise ValueError("notes 不是数组")
+    except Exception as e:
+        send(h, 400, "bad json", "text/plain")
+        V.log("便签同步：解析失败（%s，来自 %s）" % (e, ip))
+        return
+    if len(notes) > INK_MAX_NOTES:
+        send(h, 413, "too many notes", "text/plain", close=True)
+        V.log("便签同步：%d 条超上限，拒收（%s）" % (len(notes), ip))
+        return
+
+    clean = []
+    for it in notes:
+        if not isinstance(it, dict):
+            continue
+        try:
+            nid = int(it.get("id"))
+            created = int(it.get("created") or 0)
+            sec = int(it.get("sec") or 0)
+            state = int(it.get("state") or 0)
+        except (TypeError, ValueError):
+            continue
+        if nid <= 0 or created < 0 or sec < 0:
+            continue
+        text = it.get("text")
+        text = "" if text is None else str(text)
+        if len(text) > INK_MAX_TEXT:
+            text = text[:INK_MAX_TEXT]
+        clean.append({"id": nid, "created": created, "text": text,
+                      "sec": sec, "state": state})
+    if not clean:
+        send(h, 400, "no valid note", "text/plain")
+        V.log("便签同步：%d 条里没有合法的，忽略（%s）" % (len(notes), ip))
+        return
+
+    with _ink_lock:                       # 同一时刻只允许一个写入者
+        cur = _ink_load(V)
+        by_id = {}
+        for it in cur.get("notes") or []:
+            try:
+                by_id[int(it["id"])] = it
+            except (TypeError, ValueError, KeyError):
+                continue
+        added = 0
+        kept = 0
+        for it in clean:
+            old = by_id.get(it["id"])
+            if old is None:
+                by_id[it["id"]] = it
+                added += 1
+            elif (old.get("text") or "") != it["text"]:
+                kept += 1                  # 只增不改：保住电脑上已有的那份
+        merged = sorted(by_id.values(),
+                        key=lambda x: (x.get("created") or 0, x.get("id") or 0),
+                        reverse=True)
+        out = {"version": 1,
+               "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+               "count": len(merged),
+               "notes": merged}
+        p = os.path.join(V.BASE, INK_FILE)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)                 # 原子改名，看的人不会读到半截
+
+    send(h, 200, json.dumps({"ok": True, "added": added, "total": len(merged)}))
+    V.log("收到便签备份 %d 条（新增 %d，累计 %d，来自 %s）"
+          % (len(clean), added, len(merged), ip))
+    if kept:
+        V.log("便签同步：%d 条编号重复但文字不同，已保留电脑上的旧内容" % kept)
+
+
+# ── 便签推送：手机长按一条 → 写进电脑剪贴板 ──────────────────────────
+CLIP_MAX_BYTES = 256 * 1024       # 一条便签的正文，256KB 足够
+
+
+def handle_clip(h, V, n, ip):
+    """收一段纯文本，直接塞进 Windows 剪贴板。不自动粘贴（人可能不在电脑前）。"""
+    raw = h.rfile.read(n)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        send(h, 400, "text must be utf-8", "text/plain", close=True)
+        V.log("便签推送：正文不是 UTF-8（%d 字节，来自 %s）" % (n, ip))
+        return
+    text = text.replace("\r\n", "\n").strip()
+    if not text:
+        send(h, 400, "empty text", "text/plain")
+        return
+    if not V.set_clipboard(text):
+        send(h, 500, "clipboard busy", "text/plain")
+        V.log("便签推送：剪贴板写入失败（可能被别的程序占着）")
+        return
+    send(h, 200, json.dumps({"ok": True, "chars": len(text)}))
+    head = text.replace("\n", " ")[:40]
+    V.log("便签推送：%d 字已写入剪贴板（来自 %s）%s"
+          % (len(text), ip, ("｜" + head) if head else ""))
+
+
 def handle_post(h):
     import inkvoice as V
 
@@ -110,6 +262,24 @@ def handle_post(h):
         return
     if n > V.MAX_UPLOAD:
         send(h, 413, "too large", "text/plain", close=True)
+        return
+
+    # ── 便签同步：独立分支，不参与录音那套队列/磁盘/clip_id 判断 ──
+    if u.path == "/inkbackup":
+        handle_inkbackup(h, V, n, ip)
+        return
+
+    # ── 便签推送：同样独立，别走录音的 clip_id（否则日志里全是「没带 clip_id」）──
+    if u.path == "/clip":
+        if n > CLIP_MAX_BYTES:
+            send(h, 413, "too large", "text/plain", close=True)
+            V.log("便签推送：正文 %d 字节，超过上限" % n)
+            return
+        if not _take_ip(ip, n):
+            send(h, 429, "byte budget exceeded", "text/plain",
+                 {"Retry-After": "60"}, close=True)
+            return
+        handle_clip(h, V, n, ip)
         return
 
     # ── clip_id：不合法直接拒，缺了才生成 ──

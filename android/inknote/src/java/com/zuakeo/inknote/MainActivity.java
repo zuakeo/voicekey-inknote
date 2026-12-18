@@ -19,6 +19,7 @@ import android.widget.BaseAdapter;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.File;
 import java.text.SimpleDateFormat;
@@ -129,6 +130,7 @@ public class MainActivity extends Activity {
         selBar.addView(selCount, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         selBar.addView(selAction("全选", v -> selectAll()));
+        selBar.addView(selAction("推送", v -> pushPicked()));
         selBar.addView(selAction("删除", v -> deletePicked()));
         selBar.addView(selAction("取消", v -> exitSelect()));
         root.addView(selBar);
@@ -156,7 +158,7 @@ public class MainActivity extends Activity {
             startActivity(i);
             overridePendingTransition(0, 0);
         });
-        // 长按 → 进入批量选择（以前是单条删除弹窗，现在统一走勾选，单条也能删）
+        // 长按 → 进入批量选择（勾选后可以推送电脑 / 删除）
         list.setOnItemLongClickListener((p, v, pos, id) -> {
             Note n = data.get(pos);
             if (selecting) togglePick(n); else enterSelect(n);
@@ -223,6 +225,8 @@ public class MainActivity extends Activity {
         h.postDelayed(tick, 3000);
         // 回到前台时对一次热词：先问版本，没变就什么都不做
         new Thread(() -> Net.syncHotwords(MainActivity.this), "hot").start();
+        // 打开便签页也顺手对一次便签：有变化才发，没变化不发包
+        SyncService.maybeSyncInk(this, false);
     }
 
     @Override
@@ -318,7 +322,7 @@ public class MainActivity extends Activity {
         t.setText(text);
         t.setTextSize(18);
         t.setTextColor(0xFF000000);
-        t.setPadding(dp(14), dp(4), dp(14), dp(4));
+        t.setPadding(dp(10), dp(4), dp(10), dp(4));
         t.setOnClickListener(l);
         return t;
     }
@@ -357,6 +361,58 @@ public class MainActivity extends Activity {
         if (selBar == null) return;
         selBar.setVisibility(selecting ? View.VISIBLE : View.GONE);
         if (selecting) selCount.setText("已选 " + picked.size() + " 条");
+    }
+
+    /** 把勾选的几条推到电脑，写进那边的剪贴板（多条按时间从早到晚拼成一段）。 */
+    private void pushPicked() {
+        if (picked.isEmpty()) {
+            toast("先勾一条");
+            return;
+        }
+        List<Note> sel = new ArrayList<>();
+        int skipped = 0;
+        for (Note n : data) {
+            if (!picked.contains(keyOf(n))) continue;
+            if (n.id < 0 || n.text == null || n.text.trim().isEmpty()) {
+                skipped++;
+                continue;
+            }
+            sel.add(n);
+        }
+        if (sel.isEmpty()) {
+            toast("选中的还没有文字，转写完再发");
+            return;
+        }
+        Collections.sort(sel, (a, b) -> Long.compare(a.created, b.created));
+        StringBuilder sb = new StringBuilder();
+        for (Note n : sel) {
+            if (sb.length() > 0) sb.append("\n\n");
+            sb.append(n.text.trim());
+        }
+        final String body = sb.toString();
+        final int skip = skipped;
+        final int cnt = sel.size();
+        toast(cnt == 1 ? "正在发到电脑…" : "正在发 " + cnt + " 条到电脑…");
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            final String err = Net.pushClip(app, body);
+            h.post(() -> {
+                if (err == null) {
+                    toast(skip > 0 ? "已发到电脑（跳过 " + skip + " 条没文字）"
+                            : "已发到电脑剪贴板");
+                    exitSelect();
+                } else {
+                    toast("没发出去：" + err);
+                }
+            });
+        }, "pushclip").start();
+    }
+
+    /** 居中的大字提示：墨水屏上贴边的 Toast 很容易被忽略。 */
+    private void toast(String s) {
+        Toast t = Toast.makeText(this, s, Toast.LENGTH_SHORT);
+        t.setGravity(Gravity.CENTER, 0, 0);
+        t.show();
     }
 
     private void deletePicked() {

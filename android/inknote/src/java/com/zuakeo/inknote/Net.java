@@ -12,6 +12,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.util.List;
 import java.util.Locale;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -442,6 +443,133 @@ public class Net {
                 .apply();
     }
 
+    // ---------------- 便签同步 ----------------
+
+    /** 指纹 = 条数 + 最大 id。没变就一个字节都不发。 */
+    private static String inkFingerprint(List<Note> notes) {
+        return notes.size() + ":" + notes.get(notes.size() - 1).id;
+    }
+
+    /**
+     * 把便签整份推给电脑（只有文字和元数据，不含录音），电脑按 id 合并去重。
+     * 返回推过去的条数；0 = 没变化不用推；-1 = 没成功，下一轮再来。
+     * 会阻塞几秒，调用方自己放后台线程。
+     */
+    public static int syncInk(Context ctx, boolean force) {
+        String pc = prefs(ctx).getString("pc", "");
+        if (!quickReachable(pc)) return -1;
+
+        List<Note> notes;
+        try {
+            notes = new NoteDb(ctx).allForSync();      // 只读
+        } catch (Throwable t) {
+            android.util.Log.w("InkNote", "读便签失败：" + t);
+            return -1;
+        }
+        if (notes.isEmpty()) return 0;
+
+        String fp = inkFingerprint(notes);
+        String last = prefs(ctx).getString("ink_sync_fp", "");
+        if (!force && fp.equals(last == null ? "" : last)) return 0;
+
+        installTls(ctx);
+        HttpURLConnection c = null;
+        try {
+            JSONArray arr = new JSONArray();
+            for (Note n : notes) {
+                JSONObject o = new JSONObject();
+                o.put("id", n.id);
+                o.put("created", n.created);
+                o.put("text", n.text == null ? "" : n.text);
+                o.put("sec", n.sec);
+                o.put("state", n.state);
+                arr.put(o);
+            }
+            JSONObject root = new JSONObject();
+            root.put("v", 1);
+            root.put("count", notes.size());
+            root.put("notes", arr);
+
+            byte[] data = root.toString().getBytes("UTF-8");
+            c = (HttpURLConnection) new URL(normalize(pc.trim()) + "/inkbackup")
+                    .openConnection();
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(8000);
+            c.setFixedLengthStreamingMode(data.length);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            applyTls(c);          // 和取热词同一条路：同一个证书指纹、同一个令牌
+            auth(ctx, c);
+            OutputStream os = c.getOutputStream();
+            os.write(data);
+            os.flush();
+            os.close();
+            if (c.getResponseCode() != 200) return -1;
+            String body = readAll(c.getInputStream());
+            if (body == null || !new JSONObject(body).optBoolean("ok", false)) return -1;
+            prefs(ctx).edit().putString("ink_sync_fp", fp).apply();
+            return notes.size();
+        } catch (Throwable t) {
+            return -1;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    // ---------------- 推一条便签到电脑剪贴板 ----------------
+
+    /**
+     * 把一条便签的正文推到电脑，写进 Windows 剪贴板（只写剪贴板，不自动粘贴）。
+     * 返回 null = 成功；否则是给人看的一句话原因。
+     * 会阻塞几秒，调用方自己放后台线程。
+     */
+    public static String pushClip(Context ctx, String text) {
+        String body = text == null ? "" : text.trim();
+        if (body.isEmpty()) return "没有文字可发";
+
+        String pc = prefs(ctx).getString("pc", "");
+        pc = pc == null ? "" : pc.trim();
+        if (pc.isEmpty()) {
+            // 从来没配过地址：扫一次局域网，扫到就记住
+            String found = discoverPublic("", ctx);
+            if (found == null) return "还没配电脑地址，也没扫到";
+            prefs(ctx).edit().putString("pc", found).apply();
+            pc = found;
+        } else if (!quickReachable(pc)) {
+            // 只在配置的地址上试一次：扫描要十几秒，长按后干等不合适
+            return "连不上电脑（" + pc + "）";
+        }
+
+        installTls(ctx);
+        HttpURLConnection c = null;
+        try {
+            byte[] data = body.getBytes("UTF-8");
+            c = (HttpURLConnection) new URL(normalize(pc) + "/clip").openConnection();
+            applyTls(c);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(8000);
+            c.setFixedLengthStreamingMode(data.length);
+            c.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
+            auth(ctx, c);
+            OutputStream os = c.getOutputStream();
+            os.write(data);
+            os.flush();
+            os.close();
+            int code = c.getResponseCode();
+            if (code == 401) return "电脑端不认这台设备（令牌不对）";
+            if (code == 413) return "这条太长了，电脑不收";
+            if (code != 200) return "电脑端出错（HTTP " + code + "）";
+            return null;
+        } catch (Throwable t) {
+            return "发送失败，看看电脑端还在不在";
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     private static java.util.LinkedHashSet<String> wordsOf(String s) {
         java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
         if (s == null) return set;
@@ -821,5 +949,5 @@ public class Net {
     }
 
     public static final String DEFAULT_HOTWORDS =
-            "会议纪要、待办事项、汇报材料、审批、通知、截止日期、联系人、进度、交付、确认";
+            "劳务公司、签字、护照复印件、签证材料、施工日志、劳务人员、工资表、交到办公室、递交、项目部";
 }
