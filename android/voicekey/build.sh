@@ -3,7 +3,11 @@ set -e
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/src"
 OUT="$ROOT/build"
-TC="${ANDROID_TOOLCHAIN:-D:/proj/toolchain}"
+if [ -z "$ANDROID_TOOLCHAIN" ]; then
+    echo "error: set ANDROID_TOOLCHAIN first (dir with jdk-17.0.21+9 and sdk/build-tools/36.0.0)" >&2
+    exit 1
+fi
+TC="$ANDROID_TOOLCHAIN"
 JAVA="$TC/jdk-17.0.21+9/bin/java.exe"
 JAVAC="$TC/jdk-17.0.21+9/bin/javac.exe"
 BT="$TC/sdk/build-tools/36.0.0"
@@ -11,7 +15,7 @@ APKSIGNER="$BT/lib/apksigner.jar"
 AAPT2="$BT/aapt2.exe"
 ZIPALIGN="$BT/zipalign.exe"
 AJAR="$TC/sdk/platforms/android-36/android.jar"
-KS="C:/Users/user/.android/debug.keystore"
+KS="${ANDROID_KEYSTORE:-$HOME/.android/debug.keystore}"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen" "$ROOT/dist"

@@ -29,7 +29,7 @@
 构建：
 
 ```bash
-cd D:/proj/voicekey && bash build.sh
+cd android/voicekey && bash build.sh
 ```
 
 安装：
@@ -51,7 +51,7 @@ adb shell pm grant com.zuakeo.voicekey android.permission.RECORD_AUDIO
 ## 电脑端
 
 ```bash
-cd D:/proj/voicekey/pc
+cd pc
 .venv312/Scripts/python.exe inkvoice.py
 ```
 
